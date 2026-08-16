@@ -79,6 +79,22 @@ dependencies {
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.runtime.compose)
+  
+  // AI / Network
+  implementation(libs.ktor.client.core)
+  implementation(libs.ktor.client.android)
+  implementation(libs.ktor.client.content.negotiation)
+  implementation(libs.ktor.serialization.kotlinx)
+  implementation(libs.ktor.client.logging)
+  implementation(libs.okhttp)
+  
+  // Preferences / Settings
+  implementation(libs.datastore.preferences)
+  implementation(libs.datastore.core)
+  
+  // Image loading (for provider icons)
+  implementation(libs.coil.compose)
+
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   androidTestImplementation(platform(libs.androidx.compose.bom))

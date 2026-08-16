@@ -1,5 +1,6 @@
 package dev.thaulow.scrib
 
+import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -10,12 +11,18 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.thaulow.scrib.ai.AiPreferences
+import dev.thaulow.scrib.ai.AiProvider
+import dev.thaulow.scrib.ai.AiService
+import dev.thaulow.scrib.ai.PresetPrompt
+import dev.thaulow.scrib.ai.PresetPromptRepository
 import dev.thaulow.scrib.data.NoteRepository
 import dev.thaulow.scrib.data.Snapshot
 import dev.thaulow.scrib.data.UndoStackDto
 import dev.thaulow.scrib.data.UndoStackRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,241 +37,303 @@ private const val COALESCE_WINDOW_MS = 2000L
 private const val MAX_HISTORY = 100
 
 class MainViewModel(
-  private val noteRepo: NoteRepository,
-  private val undoRepo: UndoStackRepository,
-  private val savedStateHandle: SavedStateHandle,
+    private val noteRepo: NoteRepository,
+    private val undoRepo: UndoStackRepository,
+    private val savedStateHandle: SavedStateHandle,
+    private val context: Context,
+    private val aiService: AiService = AiService(LocalContext.current),
+    private val aiPreferences: AiPreferences = AiPreferences.create(LocalContext.current),
+    private val presetRepository: PresetPromptRepository = PresetPromptRepository(),
 ) : ViewModel() {
-  var value by mutableStateOf(TextFieldValue("", TextRange.Zero))
-    private set
 
-  val canUndo: Boolean get() = index > 0
-  val canRedo: Boolean get() = index < entries.lastIndex
+    var value by mutableStateOf(TextFieldValue("", TextRange.Zero))
+        private set
 
-  private var entries: MutableList<Snapshot> =
-    mutableListOf(Snapshot("", 0, 0))
-  private var index: Int = 0
-  private var lastCoalesceAt: Long = 0L
-  private var hasLocalChanges = false
-  private var hasPendingPersistence = false
-  private val _saveError = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-  val saveError: SharedFlow<Unit> = _saveError.asSharedFlow()
+    val canUndo: Boolean get() = index > 0
+    val canRedo: Boolean get() = index < entries.lastIndex
 
-  val pendingShareFlow: StateFlow<String?> =
-    savedStateHandle.getStateFlow(PENDING_SHARE_KEY, null)
-  var pendingShare: String?
-    get() = pendingShareFlow.value
-    private set(value) {
-      savedStateHandle[PENDING_SHARE_KEY] = value
+    // AI state
+    val isAiLoading = MutableStateFlow(false)
+    val aiError = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val presets: List<PresetPrompt> = presetRepository.getAllPresets()
+
+    private var entries: MutableList<Snapshot> =
+        mutableListOf(Snapshot("", 0, 0))
+    private var index: Int = 0
+    private var lastCoalesceAt: Long = 0L
+    private var hasLocalChanges = false
+    private var hasPendingPersistence = false
+    private val _saveError = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val saveError: SharedFlow<Unit> = _saveError.asSharedFlow()
+
+    val pendingShareFlow: StateFlow<String?> =
+        savedStateHandle.getStateFlow(PENDING_SHARE_KEY, null)
+    var pendingShare: String?
+        get() = pendingShareFlow.value
+        private set(value) {
+            savedStateHandle[PENDING_SHARE_KEY] = value
+        }
+
+    val pendingTextSourceFlow: StateFlow<TextSource?> =
+        savedStateHandle
+            .getStateFlow<String?>(PENDING_TEXT_SOURCE_KEY, null)
+            .map { name -> enumValues<TextSource>().firstOrNull { it.name == name } }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    init {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) { loadInitialState() }
+            if (hasLocalChanges || loaded == null) return@launch
+            entries = loaded.entries
+            index = loaded.index
+            value = loaded.current.toTextFieldValue()
+        }
     }
 
-  val pendingTextSourceFlow: StateFlow<TextSource?> =
-    savedStateHandle
-      .getStateFlow<String?>(PENDING_TEXT_SOURCE_KEY, null)
-      .map { name -> enumValues<TextSource>().firstOrNull { it.name == name } }
-      .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-  init {
-    viewModelScope.launch {
-      val loaded = withContext(Dispatchers.IO) { loadInitialState() }
-      if (hasLocalChanges || loaded == null) return@launch
-      entries = loaded.entries
-      index = loaded.index
-      value = loaded.current.toTextFieldValue()
+    private fun loadInitialState(): InitialState? {
+        val dto = undoRepo.load()
+        if (dto != null && dto.entries.isNotEmpty()) {
+            val loadedEntries = dto.entries.toMutableList()
+            val loadedIndex = dto.index.coerceIn(0, loadedEntries.lastIndex)
+            return InitialState(loadedEntries, loadedIndex, loadedEntries[loadedIndex])
+        }
+        val text = noteRepo.load()
+        val seed = Snapshot(text, 0, 0)
+        return InitialState(mutableListOf(seed), 0, seed)
     }
-  }
 
-  private fun loadInitialState(): InitialState? {
-    val dto = undoRepo.load()
-    if (dto != null && dto.entries.isNotEmpty()) {
-      val loadedEntries = dto.entries.toMutableList()
-      val loadedIndex = dto.index.coerceIn(0, loadedEntries.lastIndex)
-      return InitialState(loadedEntries, loadedIndex, loadedEntries[loadedIndex])
+    fun onValueChange(new: TextFieldValue) {
+        hasLocalChanges = true
+        val textChanged = new.text != value.text
+        value = new
+        if (!textChanged) {
+            // cursor-only move: update current snapshot's cursor without a new history entry
+            entries[index] = Snapshot(new.text, new.selection.start, new.selection.end)
+            hasPendingPersistence = true
+            return
+        }
+        val now = System.currentTimeMillis()
+        val coalesce = now - lastCoalesceAt < COALESCE_WINDOW_MS && index == entries.lastIndex
+        if (coalesce) {
+            entries[index] = Snapshot(new.text, new.selection.start, new.selection.end)
+        } else {
+            pushSnapshotFromValue()
+        }
+        lastCoalesceAt = now
+        hasPendingPersistence = true
     }
-    val text = noteRepo.load()
-    val seed = Snapshot(text, 0, 0)
-    return InitialState(mutableListOf(seed), 0, seed)
-  }
 
-  fun onValueChange(new: TextFieldValue) {
-    hasLocalChanges = true
-    val textChanged = new.text != value.text
-    value = new
-    if (!textChanged) {
-      // cursor-only move: update current snapshot's cursor without a new history entry
-      entries[index] = Snapshot(new.text, new.selection.start, new.selection.end)
-      hasPendingPersistence = true
-      return
+    fun handleSharedText(
+        text: String,
+        key: String,
+        forceHandle: Boolean = false,
+        source: TextSource = TextSource.SHARE,
+    ) {
+        if (!forceHandle && isShareHandled(key)) return
+        pendingShare = text
+        savedStateHandle[PENDING_TEXT_SOURCE_KEY] = source.name
+        savedStateHandle[LAST_HANDLED_SHARE_KEY] = key
     }
-    val now = System.currentTimeMillis()
-    val coalesce = now - lastCoalesceAt < COALESCE_WINDOW_MS && index == entries.lastIndex
-    if (coalesce) {
-      entries[index] = Snapshot(new.text, new.selection.start, new.selection.end)
-    } else {
-      pushSnapshotFromValue()
+
+    fun markShareHandled(
+        key: String,
+        forceHandle: Boolean = false,
+    ) {
+        if (!forceHandle && isShareHandled(key)) return
+        savedStateHandle[LAST_HANDLED_SHARE_KEY] = key
     }
-    lastCoalesceAt = now
-    hasPendingPersistence = true
-  }
 
-  fun handleSharedText(
-    text: String,
-    key: String,
-    forceHandle: Boolean = false,
-    source: TextSource = TextSource.SHARE,
-  ) {
-    if (!forceHandle && isShareHandled(key)) return
-    pendingShare = text
-    savedStateHandle[PENDING_TEXT_SOURCE_KEY] = source.name
-    savedStateHandle[LAST_HANDLED_SHARE_KEY] = key
-  }
-
-  fun markShareHandled(
-    key: String,
-    forceHandle: Boolean = false,
-  ) {
-    if (!forceHandle && isShareHandled(key)) return
-    savedStateHandle[LAST_HANDLED_SHARE_KEY] = key
-  }
-
-  fun clearPendingShare() {
-    pendingShare = null
-    savedStateHandle[PENDING_TEXT_SOURCE_KEY] = null
-  }
-
-  fun clear() {
-    if (value.text.isEmpty()) return
-    setValueAndPush(TextFieldValue("", TextRange.Zero))
-  }
-
-  fun replaceWith(pasted: String) {
-    val normalized = normalize(pasted)
-    if (normalized == value.text) return
-    setValueAndPush(TextFieldValue(normalized, TextRange(normalized.length)))
-  }
-
-  fun append(pasted: String) {
-    val normalized = normalize(pasted)
-    if (normalized.isEmpty()) return
-    val combined = if (value.text.isEmpty()) normalized else "${value.text}\n\n$normalized"
-    setValueAndPush(TextFieldValue(combined, TextRange(combined.length)))
-  }
-
-  fun undo() {
-    if (!canUndo) return
-    index -= 1
-    value = entries[index].toTextFieldValue()
-    lastCoalesceAt = 0L
-    flushPendingSave()
-  }
-
-  fun redo() {
-    if (!canRedo) return
-    index += 1
-    value = entries[index].toTextFieldValue()
-    lastCoalesceAt = 0L
-    flushPendingSave()
-  }
-
-  fun moveCursor(delta: Int) {
-    val len = value.text.length
-    val sel = value.selection
-    val newPos =
-      when {
-        !sel.collapsed && delta < 0 -> sel.min
-        !sel.collapsed && delta > 0 -> sel.max
-        else -> (sel.end + delta).coerceIn(0, len)
-      }
-    onValueChange(value.copy(selection = TextRange(newPos)))
-  }
-
-  fun moveCursorToLine(
-    delta: Int,
-    layout: TextLayoutResult,
-  ) {
-    val cursor = value.selection.end
-    val currentLine = layout.getLineForOffset(cursor)
-    val targetLine = currentLine + delta
-    if (targetLine < 0 || targetLine >= layout.lineCount) return
-    val x = layout.getHorizontalPosition(cursor, true)
-    val y = (layout.getLineTop(targetLine) + layout.getLineBottom(targetLine)) / 2f
-    val newPos = layout.getOffsetForPosition(Offset(x, y))
-    onValueChange(value.copy(selection = TextRange(newPos)))
-  }
-
-  fun selectCurrentWord() {
-    val text = value.text
-    if (text.isEmpty()) return
-    val caret = value.selection.end
-    val isWord: (Char) -> Boolean = { it.isLetterOrDigit() || it == '_' }
-    val pivot =
-      when {
-        caret < text.length && isWord(text[caret]) -> caret
-        caret > 0 && isWord(text[caret - 1]) -> caret - 1
-        else -> return
-      }
-    var start = pivot
-    while (start > 0 && isWord(text[start - 1])) start--
-    var end = pivot + 1
-    while (end < text.length && isWord(text[end])) end++
-    onValueChange(value.copy(selection = TextRange(start, end)))
-  }
-
-  fun flushPendingSave() {
-    if (!hasPendingPersistence) return
-    val success = runBlocking(Dispatchers.IO) { persist() }
-    hasPendingPersistence = !success
-    if (!success) {
-      _saveError.tryEmit(Unit)
+    fun clearPendingShare() {
+        pendingShare = null
+        savedStateHandle[PENDING_TEXT_SOURCE_KEY] = null
     }
-  }
 
-  private fun setValueAndPush(new: TextFieldValue) {
-    hasLocalChanges = true
-    value = new
-    pushSnapshotFromValue()
-    lastCoalesceAt = 0L
-    hasPendingPersistence = true
-  }
-
-  private fun pushSnapshotFromValue() {
-    // truncate redo tail
-    if (index < entries.lastIndex) {
-      while (entries.lastIndex > index) entries.removeAt(entries.lastIndex)
+    fun clear() {
+        if (value.text.isEmpty()) return
+        setValueAndPush(TextFieldValue("", TextRange.Zero))
     }
-    entries.add(Snapshot(value.text, value.selection.start, value.selection.end))
-    // cap
-    while (entries.size > MAX_HISTORY) {
-      entries.removeAt(0)
+
+    fun replaceWith(pasted: String) {
+        val normalized = normalize(pasted)
+        if (normalized == value.text) return
+        setValueAndPush(TextFieldValue(normalized, TextRange(normalized.length)))
     }
-    index = entries.lastIndex
-  }
 
-  private fun persist(): Boolean {
-    val noteOk = runCatching { noteRepo.save(value.text) }.isSuccess
-    val undoOk = runCatching { undoRepo.save(UndoStackDto(entries.toList(), index)) }.isSuccess
-    return noteOk && undoOk
-  }
+    fun append(pasted: String) {
+        val normalized = normalize(pasted)
+        if (normalized.isEmpty()) return
+        val combined = if (value.text.isEmpty()) normalized else "${value.text}\n\n$normalized"
+        setValueAndPush(TextFieldValue(combined, TextRange(combined.length)))
+    }
 
-  private fun isShareHandled(key: String): Boolean = savedStateHandle.get<String>(LAST_HANDLED_SHARE_KEY) == key
+    fun undo() {
+        if (!canUndo) return
+        index -= 1
+        value = entries[index].toTextFieldValue()
+        lastCoalesceAt = 0L
+        flushPendingSave()
+    }
 
-  private data class InitialState(
-    val entries: MutableList<Snapshot>,
-    val index: Int,
-    val current: Snapshot,
-  )
+    fun redo() {
+        if (!canRedo) return
+        index += 1
+        value = entries[index].toTextFieldValue()
+        lastCoalesceAt = 0L
+        flushPendingSave()
+    }
 
-  private companion object {
-    const val PENDING_SHARE_KEY = "pending_share"
-    const val PENDING_TEXT_SOURCE_KEY = "pending_text_source"
-    const val LAST_HANDLED_SHARE_KEY = "last_handled_share"
-  }
+    fun moveCursor(delta: Int) {
+        val len = value.text.length
+        val sel = value.selection
+        val newPos =
+            when {
+                !sel.collapsed && delta < 0 -> sel.min
+                !sel.collapsed && delta > 0 -> sel.max
+                else -> (sel.end + delta).coerceIn(0, len)
+            }
+        onValueChange(value.copy(selection = TextRange(newPos)))
+    }
 
-  private fun normalize(s: String): String = if ('\r' in s) s.replace("\r\n", "\n").replace('\r', '\n') else s
+    fun moveCursorToLine(
+        delta: Int,
+        layout: TextLayoutResult,
+    ) {
+        val cursor = value.selection.end
+        val currentLine = layout.getLineForOffset(cursor)
+        val targetLine = currentLine + delta
+        if (targetLine < 0 || targetLine >= layout.lineCount) return
+        val x = layout.getHorizontalPosition(cursor, true)
+        val y = (layout.getLineTop(targetLine) + layout.getLineBottom(targetLine)) / 2f
+        val newPos = layout.getOffsetForPosition(Offset(x, y))
+        onValueChange(value.copy(selection = TextRange(newPos)))
+    }
 
-  private fun Snapshot.toTextFieldValue(): TextFieldValue {
-    val len = text.length
-    val start = cursorStart.coerceIn(0, len)
-    val end = cursorEnd.coerceIn(0, len)
-    return TextFieldValue(text, TextRange(start, end))
-  }
+    fun selectCurrentWord() {
+        val text = value.text
+        if (text.isEmpty()) return
+        val caret = value.selection.end
+        val isWord: (Char) -> Boolean = { it.isLetterOrDigit() || it == '_' }
+        val pivot =
+            when {
+                caret < text.length && isWord(text[caret]) -> caret
+                caret > 0 && isWord(text[caret - 1]) -> caret - 1
+                else -> return
+            }
+        var start = pivot
+        while (start > 0 && isWord(text[start - 1])) start--
+        var end = pivot + 1
+        while (end < text.length && isWord(text[end])) end++
+        onValueChange(value.copy(selection = TextRange(start, end)))
+    }
+
+    // AI functions
+    fun sendAiPrompt(prompt: String, inputText: String = "") {
+        viewModelScope.launch {
+            val provider = aiPreferences.provider
+            val apiKey = aiPreferences.apiKey
+            if (apiKey.isNullOrBlank()) {
+                aiError.tryEmit("No API key configured. Please set one in settings.")
+                return@launch
+            }
+
+            isAiLoading.value = true
+            val selectedText = getSelectedOrFullText(inputText)
+            val result = aiService.sendPrompt(provider, apiKey, prompt, selectedText)
+            isAiLoading.value = false
+
+            when (result) {
+                is kotlin.Result.Success -> {
+                    val response = result.getOrNull() ?: ""
+                    if (response.isNotBlank()) {
+                        replaceWithAiResponse(response)
+                    }
+                }
+                is kotlin.Result.Failure -> {
+                    aiError.tryEmit("AI request failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}")
+                }
+            }
+        }
+    }
+
+    fun appendAiResponse(response: String) {
+        val normalized = normalize(response)
+        if (normalized.isEmpty()) return
+        val combined = if (value.text.isEmpty()) normalized else "${value.text}\n\n$normalized"
+        setValueAndPush(TextFieldValue(combined, TextRange(combined.length)))
+    }
+
+    fun replaceWithAiResponse(response: String) {
+        val normalized = normalize(response)
+        if (normalized == value.text) return
+        setValueAndPush(TextFieldValue(normalized, TextRange(normalized.length)))
+    }
+
+    private fun getSelectedOrFullText(inputText: String): String {
+        return if (inputText.isNotBlank()) {
+            inputText
+        } else if (!value.selection.collapsed) {
+            value.text.substring(value.selection.min, value.selection.max)
+        } else {
+            value.text
+        }
+    }
+
+    fun flushPendingSave() {
+        if (!hasPendingPersistence) return
+        val success = runBlocking(Dispatchers.IO) { persist() }
+        hasPendingPersistence = !success
+        if (!success) {
+            _saveError.tryEmit(Unit)
+        }
+    }
+
+    private fun setValueAndPush(new: TextFieldValue) {
+        hasLocalChanges = true
+        value = new
+        pushSnapshotFromValue()
+        lastCoalesceAt = 0L
+        hasPendingPersistence = true
+    }
+
+    private fun pushSnapshotFromValue() {
+        // truncate redo tail
+        if (index < entries.lastIndex) {
+            while (entries.lastIndex > index) entries.removeAt(entries.lastIndex)
+        }
+        entries.add(Snapshot(value.text, value.selection.start, value.selection.end))
+        // cap
+        while (entries.size > MAX_HISTORY) {
+            entries.removeAt(0)
+        }
+        index = entries.lastIndex
+    }
+
+    private fun persist(): Boolean {
+        val noteOk = runCatching { noteRepo.save(value.text) }.isSuccess
+        val undoOk = runCatching { undoRepo.save(UndoStackDto(entries.toList(), index)) }.isSuccess
+        return noteOk && undoOk
+    }
+
+    private fun isShareHandled(key: String): Boolean = savedStateHandle.get<String>(LAST_HANDLED_SHARE_KEY) == key
+
+    private data class InitialState(
+        val entries: MutableList<Snapshot>,
+        val index: Int,
+        val current: Snapshot,
+    )
+
+    private companion object {
+        const val PENDING_SHARE_KEY = "pending_share"
+        const val PENDING_TEXT_SOURCE_KEY = "pending_text_source"
+        const val LAST_HANDLED_SHARE_KEY = "last_handled_share"
+    }
+
+    private fun normalize(s: String): String = if ('\r' in s) s.replace("\r\n", "\n").replace('\r', '\n') else s
+
+    private fun Snapshot.toTextFieldValue(): TextFieldValue {
+        val len = text.length
+        val start = cursorStart.coerceIn(0, len)
+        val end = cursorEnd.coerceIn(0, len)
+        return TextFieldValue(text, TextRange(start, end))
+    }
 }
